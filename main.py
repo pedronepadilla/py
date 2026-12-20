@@ -12,9 +12,10 @@ import socket
 import aiohttp
 import websockets
 import psutil
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any, Tuple
 from urllib.parse import urlparse
+from file_manager import execute_file_op
 import pty
 import select
 import shutil
@@ -234,7 +235,8 @@ class SystemInfoCollector:
             },
             "uptime": int(time.time() - psutil.boot_time()),
             "process": process_count,
-            "message": ""
+            "message": "",
+            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         }
         
         Logger.debug(f"实时监控数据: {json.dumps(info, indent=2)}", 2)
@@ -723,6 +725,27 @@ class TerminalSessionHandler:
             env = os.environ.copy()
             env.pop('PROMPT_COMMAND', None)
 
+            # 0. 在启动 PTY 之前发送登录欢迎信息（避免异步等待期间丢失 bash 初始提示符）
+            if platform.system() != "Windows":
+                banner_parts = []
+                try:
+                    u = platform.uname()
+                    uname_line = " ".join(p for p in (u.system, u.node, u.release, u.version, u.machine) if p)
+                    if uname_line:
+                        banner_parts.append(uname_line)
+                except Exception:
+                    pass
+                try:
+                    if os.path.exists("/etc/motd"):
+                        with open("/etc/motd", "r", encoding="utf-8", errors="replace") as f:
+                            motd = f.read().replace("\r\n", "\n").replace("\n", "\r\n").rstrip()
+                        if motd:
+                            banner_parts.append(motd)
+                except Exception:
+                    pass
+                if banner_parts:
+                    await websocket.send("\r\n".join(banner_parts) + "\r\n")
+
             # 1. 创建 PTY
             self.master_fd, self.slave_fd = pty.openpty()
             
@@ -835,11 +858,33 @@ class EventHandler:
     
     async def handle_event(self, event: Dict[str, Any]):
         """处理事件"""
-        message_type = event.get('message', '')
-        
-        Logger.info(f"收到服务器事件: {message_type}")
+        if not isinstance(event, dict):
+            return
         Logger.debug(f"事件详情: {json.dumps(event, indent=2)}", 2)
-        
+
+        if event.get('jsonrpc') == '2.0':
+            method = event.get('method', '')
+            if not method:
+                # 忽略 JSON-RPC 响应包
+                return
+            params = event.get('params') or {}
+            Logger.info(f"收到服务器 v2 事件: {method}")
+
+            if method == 'agent.exec':
+                await self._handle_remote_exec(params)
+            elif method == 'agent.ping':
+                await self._handle_ping_task(params)
+            elif method == 'agent.terminal.request':
+                await self._handle_terminal(params)
+            elif method == 'agent.file':
+                await self._handle_file_operation(params)
+            else:
+                Logger.warning(f"未知的 v2 事件类型: {method}")
+            return
+
+        message_type = event.get('message', '')
+        Logger.info(f"收到服务器事件: {message_type}")
+
         if message_type == 'exec':
             await self._handle_remote_exec(event)
         elif message_type == 'ping':
@@ -848,6 +893,49 @@ class EventHandler:
             await self._handle_terminal(event)
         else:
             Logger.warning(f"未知的事件类型: {message_type}")
+
+    async def _handle_file_operation(self, params: Dict[str, Any]):
+        """处理 v2 agent.file 文件管理事件"""
+        request_id = params.get('request_id', '')
+        op = params.get('op', '')
+        args = params.get('args') or {}
+        if not request_id or not op:
+            Logger.error("文件操作请求缺少 request_id 或 op")
+            return
+        if self.disable_remote_control:
+            Logger.warning(f"远程控制已禁用，拒绝文件操作: {op}")
+            await self._report_file_result(request_id, False, error_message="remote control disabled")
+            return
+        Logger.info(f"执行文件操作: {op}")
+        try:
+            result = await execute_file_op(op, args, self.config, self.session, get_cf_access_headers)
+            await self._report_file_result(request_id, True, result=result)
+        except Exception as e:
+            Logger.error(f"文件操作 {op} 失败: {e}")
+            await self._report_file_result(request_id, False, error_message=str(e))
+
+    async def _report_file_result(self, request_id: str, ok: bool, result: Any = None, error_message: str = ""):
+        """上报 v2 agent.file.result"""
+        report_url = f"{self.config['http_server']}/api/clients/v2/rpc?token={self.config['token']}"
+        params: Dict[str, Any] = {"request_id": request_id, "ok": bool(ok)}
+        if ok and result is not None:
+            params["result"] = result
+        if not ok and error_message:
+            params["error"] = str(error_message)
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "method": "agent.file.result",
+            "params": params,
+            "id": f"file-{int(time.time() * 1000)}"
+        }
+        try:
+            headers = get_cf_access_headers(self.config)
+            async with self.session.post(report_url, json=rpc_payload, headers=headers) as response:
+                if response.status not in (200, 201):
+                    error_body = await response.text()
+                    Logger.error(f"文件操作结果上报失败 - HTTP: {response.status}, 响应: {error_body}")
+        except Exception as e:
+            Logger.error(f"文件操作结果上报异常: {e}")
     
     async def _handle_remote_exec(self, event: Dict[str, Any]):
         """处理远程执行"""
@@ -956,25 +1044,26 @@ class EventHandler:
             await self._report_exec_result(task_id, f"命令执行异常: {e}", -1)
     
     async def _report_exec_result(self, task_id: str, result: str, exit_code: int):
-        """上报执行结果"""
-        report_url = f"{self.config['http_server']}/api/clients/task/result?token={self.config['token']}"
-        
-        # 确保时间格式正确（RFC3339 或带时区的 ISO 格式）
-        from datetime import timezone
-        finished_at = datetime.now(timezone.utc).isoformat()
-        
-        report_data = {
-            "task_id": task_id,
-            "result": result,
-            "exit_code": exit_code,
-            "finished_at": finished_at
+        """上报执行结果 (v2 JSON-RPC)"""
+        report_url = f"{self.config['http_server']}/api/clients/v2/rpc?token={self.config['token']}"
+        finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "method": "agent.taskResult",
+            "params": {
+                "task_id": task_id,
+                "result": result,
+                "exit_code": exit_code,
+                "finished_at": finished_at
+            },
+            "id": f"task-{int(time.time() * 1000)}"
         }
-        
-        Logger.debug(f"上报执行结果: {json.dumps(report_data, indent=2)}", 2)
-        
+
+        Logger.debug(f"上报执行结果: {json.dumps(rpc_payload, indent=2)}", 2)
+
         try:
             headers = get_cf_access_headers(self.config)
-            async with self.session.post(report_url, json=report_data, headers=headers) as response:
+            async with self.session.post(report_url, json=rpc_payload, headers=headers) as response:
                 if response.status in (200, 201):
                     Logger.info("执行结果上报成功")
                 else:
@@ -1086,17 +1175,32 @@ class EventHandler:
             return -1
     
     async def _report_ping_result(self, task_id: str, ping_type: str, value: float):
-        """上报网络探测结果"""
-        result_data = {
-            "type": "ping_result",
-            "task_id": int(task_id),
-            "ping_type": ping_type,
-            "value": value,
-            "finished_at": datetime.now().isoformat()
+        """上报网络探测结果 (v2 JSON-RPC)"""
+        report_url = f"{self.config['http_server']}/api/clients/v2/rpc?token={self.config['token']}"
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "method": "agent.pingResult",
+            "params": {
+                "task_id": int(task_id),
+                "ping_type": ping_type,
+                "value": round(value),
+                "finished_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            },
+            "id": f"ping-{int(time.time() * 1000)}"
         }
-        
-        Logger.debug(f"上报网络探测结果: {json.dumps(result_data, indent=2)}", 2)
-        # 注意：这里需要通过 WebSocket 上报，在主监控循环中实现
+
+        Logger.debug(f"上报网络探测结果: {json.dumps(rpc_payload, indent=2)}", 2)
+
+        try:
+            headers = get_cf_access_headers(self.config)
+            async with self.session.post(report_url, json=rpc_payload, headers=headers) as response:
+                if response.status in (200, 201):
+                    Logger.info("网络探测结果上报成功")
+                else:
+                    error_body = await response.text()
+                    Logger.error(f"网络探测结果上报失败 - HTTP: {response.status}, 响应: {error_body}")
+        except Exception as e:
+            Logger.error(f"网络探测结果上报异常: {e}")
     
     async def _handle_terminal(self, event: Dict[str, Any]):
         """处理终端连接"""
@@ -1160,9 +1264,9 @@ class KomariMonitorClient:
                 await asyncio.sleep(self.config.get('reconnect_interval', 5))
     
     async def _run_monitoring_cycle(self):
-        """运行监控周期"""
-        basic_info_url = f"{self.config['http_server']}/api/clients/uploadBasicInfo?token={self.config['token']}"
-        ws_url = self.config['http_server'].replace('http', 'ws') + f"/api/clients/report?token={self.config['token']}"
+        """运行监控周期 (v2 JSON-RPC)"""
+        basic_info_url = f"{self.config['http_server']}/api/clients/v2/rpc?token={self.config['token']}"
+        ws_url = self.config['http_server'].replace('http', 'ws') + f"/api/clients/v2/rpc?token={self.config['token']}"
         
         # 启动时立即上报基础信息
         await self._push_basic_info(basic_info_url)
@@ -1171,19 +1275,23 @@ class KomariMonitorClient:
         await self._start_websocket_monitoring(ws_url, basic_info_url)
     
     async def _push_basic_info(self, url: str) -> bool:
-        """推送基础信息"""
+        """推送基础信息 (v2 JSON-RPC)"""
         basic_info = await self.system_info.get_basic_info()
+        rpc_payload = {
+            "jsonrpc": "2.0",
+            "method": "agent.basicInfo",
+            "params": {"info": basic_info},
+            "id": f"basic-{int(time.time() * 1000)}"
+        }
         
-        # 在推送前打印基础信息数据，按照指定格式
         Logger.info("基础信息上报数据:")
         Logger.info(json.dumps(basic_info, indent=2))
-        Logger.info(json.dumps(basic_info, indent=1))
         Logger.debug(f"推送基础信息到: {url}", 1)
         
         try:
             headers = get_cf_access_headers(self.config)
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=basic_info, headers=headers) as response:
+                async with session.post(url, json=rpc_payload, headers=headers) as response:
                     if response.status in (200, 201):
                         Logger.info("基础信息推送成功")
                         self.last_basic_info_report = time.time()
@@ -1205,7 +1313,7 @@ class KomariMonitorClient:
             Logger.debug("已附加 Cloudflare Access 服务令牌请求头", 2)
         
         try:
-            async with websockets.connect(ws_url, **ws_kwargs) as websocket:
+            async with websockets.connect(ws_url, ping_interval=30, **ws_kwargs) as websocket:
                 Logger.info("WebSocket 连接成功，开始监控")
                 
                 # 启动消息处理任务
@@ -1267,7 +1375,12 @@ class KomariMonitorClient:
             Logger.debug(f"准备发送实时数据: {json.dumps(realtime_info, indent=2)}", 2)
             
             try:
-                await websocket.send(json.dumps(realtime_info))
+                rpc_report = {
+                    "jsonrpc": "2.0",
+                    "method": "agent.report",
+                    "params": {"report": realtime_info}
+                }
+                await websocket.send(json.dumps(rpc_report))
                 sequence += 1
                 Logger.debug(f"第 {sequence} 条数据发送成功", 2)
             except Exception as e:
@@ -1471,7 +1584,8 @@ async def main():
     """主函数"""
     try:
         config = get_final_config()
-        start_blank_web_server(80)
+        port = int(os.getenv('PORT') or 8080)
+        start_blank_web_server(port)
         # 环境检查并启动监控
         if await check_environment():
             Logger.set_log_level(config['log_level'])
